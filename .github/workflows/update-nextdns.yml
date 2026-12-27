@@ -26,16 +26,16 @@ jobs:
       - name: Update denylist for all accounts
         env:
           NEXTDNS_ACCOUNT_1_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_1_API_KEY }}
+          NEXTDNS_ACCOUNT_1_PROFILES: ${{ secrets.NEXTDNS_ACCOUNT_1_PROFILES }}
           NEXTDNS_ACCOUNT_2_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_2_API_KEY }}
+          NEXTDNS_ACCOUNT_2_PROFILES: ${{ secrets.NEXTDNS_ACCOUNT_2_PROFILES }}
           NEXTDNS_ACCOUNT_3_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_3_API_KEY }}
-          NEXTDNS_ACCOUNT_4_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_4_API_KEY }}
-          NEXTDNS_ACCOUNT_5_API_KEY: ${{ secrets.NEXTDNS_ACCOUNT_5_API_KEY }}
+          NEXTDNS_ACCOUNT_3_PROFILES: ${{ secrets.NEXTDNS_ACCOUNT_3_PROFILES }}
         run: |
           LISTS_FILE="blocklists.txt"
 
           if [ ! -f "$LISTS_FILE" ]; then
             echo "::error::Blocklists file not found: $LISTS_FILE"
-            echo "Create it with one blocklist URL per line."
             exit 1
           fi
 
@@ -52,15 +52,12 @@ jobs:
           COMBINED_RAW="$TEMP_DIR/blocklist_combined_raw.txt"
           touch "$COMBINED_RAW"
 
-          # Download each blocklist URL and merge
           url_index=1
           while IFS= read -r url || [ -n "$url" ]; do
-            # Skip empty lines and comments
             url=$(echo "$url" | sed 's/[[:space:]]*$//' | sed 's/^[[:space:]]*//')
             [ -z "$url" ] && continue
             case "$url" in \#*) continue;; esac
 
-            echo ""
             echo "Downloading blocklist $url_index: $url"
             if curl -sfL "$url" -o "$TEMP_DIR/source_$url_index.txt"; then
               lines=$(wc -l < "$TEMP_DIR/source_$url_index.txt")
@@ -73,10 +70,6 @@ jobs:
             url_index=$((url_index + 1))
           done < "$LISTS_FILE"
 
-          echo ""
-          echo "Combined raw blocklist: $(wc -l < "$COMBINED_RAW") total lines"
-
-          # Normalize: strip inline comments, trim whitespace, drop empty lines, sort+dedup
           CLEAN_FILE="$TEMP_DIR/blocklist_clean.txt"
           sed 's/#.*//' "$COMBINED_RAW" \
             | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
@@ -90,42 +83,36 @@ jobs:
           total_failed=0
 
           while true; do
-            secret_name="NEXTDNS_ACCOUNT_${account_num}_API_KEY"
-            api_key_value=${!secret_name}
+            key_var="NEXTDNS_ACCOUNT_${account_num}_API_KEY"
+            prof_var="NEXTDNS_ACCOUNT_${account_num}_PROFILES"
+            api_key_value=${!key_var}
+            profiles_raw=${!prof_var}
 
             if [ -z "$api_key_value" ]; then
               echo "No more accounts found (checked up to account $((account_num - 1)))"
               break
             fi
 
-            echo ""
             echo "================================"
             echo "Processing account $account_num"
             echo "================================"
 
             export NEXTDNS_API_KEY="$api_key_value"
-
-            echo "Fetching all profiles for account $account_num..."
-            profiles=$(nextdnsctl profile-list 2>/dev/null | grep -oP '^[a-z0-9]+(?=:)' | grep -v '^$')
+            profiles=$(echo "$profiles_raw" | tr ',' ' ')
 
             if [ -z "$profiles" ]; then
-              echo "::warning::No profiles found for account $account_num"
+              echo "::warning::No profiles set in $prof_var"
               account_num=$((account_num + 1))
               continue
             fi
-
-            echo "Found profiles:"
-            echo "$profiles"
-            echo ""
 
             account_failed=0
 
             for profile in $profiles; do
               echo "--- Profile: $profile ---"
 
-              # Step 1: Export current denylist and find stale entries
               echo "Exporting current denylist..."
-              if nextdnsctl denylist export "$profile" 2>/dev/null \
+              if nextdnsctl -p "$profile" denylist export 2>/dev/null \
                 | sed 's/#.*//' \
                 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
                 | grep -v '^$' \
@@ -138,7 +125,7 @@ jobs:
 
                 if [ "$stale_count" -gt 0 ]; then
                   echo "Found $stale_count stale domain(s) to remove"
-                  if xargs -r nextdnsctl denylist remove "$profile" < "$STALE_FILE" 2>&1; then
+                  if xargs -r nextdnsctl -p "$profile" denylist remove < "$STALE_FILE" 2>&1; then
                     echo "✓ Removed $stale_count stale domain(s)"
                   else
                     echo "::warning::Some stale domains may not have been removed for profile $profile"
@@ -150,31 +137,18 @@ jobs:
                 echo "::warning::Failed to export denylist for profile $profile, skipping cleanup"
               fi
 
-              # Step 2: Import (delta-aware, only adds missing domains)
               echo "Importing blocklist..."
-              if nextdnsctl denylist import "$profile" "$COMBINED_RAW" 2>&1; then
+              if nextdnsctl -p "$profile" denylist import "$CLEAN_FILE" 2>&1; then
                 echo "✓ Import completed for profile: $profile"
               else
                 echo "✗ Failed to import for profile: $profile"
                 account_failed=1
                 total_failed=1
               fi
-              echo ""
             done
-
-            if [ $account_failed -eq 0 ]; then
-              echo "✓ All profiles updated successfully for account $account_num!"
-            else
-              echo "✗ Some profiles failed for account $account_num"
-            fi
 
             account_num=$((account_num + 1))
           done
-
-          echo ""
-          echo "================================"
-          echo "Update cycle complete"
-          echo "================================"
 
           if [ $total_failed -eq 1 ]; then
             echo "::error::Some accounts had failures"
